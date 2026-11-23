@@ -814,10 +814,12 @@ export function AnalysisResultView({
         defaultDistrictId={defaultDistrictId}
       />
 
-      {/* Transparent Grounding Sources Footer */}
+      {/* Transparent Google Search Grounding Sources Footer */}
       {result.groundingSources.length > 0 && (
         <section className="pt-8 border-t border-zinc-200">
-          <h3 className="text-xs font-semibold text-zinc-700">AI 검색 참고 출처</h3>
+          <h3 className="text-xs font-semibold text-zinc-700">
+            Google 검색 기반 참고 출처 ({result.groundingSources.length})
+          </h3>
           <ul className="mt-2.5 flex flex-wrap gap-x-5 gap-y-2 text-xs text-zinc-500">
             {result.groundingSources.map((source) => (
               <li key={source.uri}>
@@ -827,7 +829,7 @@ export function AnalysisResultView({
                   rel="noopener noreferrer"
                   className="inline-flex items-center gap-1 hover:text-[#111113] underline underline-offset-4"
                 >
-                  <span className="truncate max-w-[240px]">{source.title}</span>
+                  <span className="truncate max-w-[260px]">{source.title}</span>
                   <ExternalLink className="w-3 h-3 shrink-0" />
                 </a>
               </li>

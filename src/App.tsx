@@ -698,7 +698,12 @@ export default function App() {
           </>
         )}
 
-        {activeTab === 'trends' && <TrendLensView onScanTrendLook={handleScanLookUrl} />}
+        {activeTab === 'trends' && (
+          <TrendLensView
+            defaultDistrictId={preferences.defaultDistrictId}
+            onScanTrendLook={handleScanLookUrl}
+          />
+        )}
 
         {activeTab === 'wardrobe' && (
           <WardrobeView

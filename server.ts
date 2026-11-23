@@ -2,6 +2,7 @@ import 'dotenv/config';
 import express from 'express';
 import type { Request, Response } from 'express';
 import fs from 'fs';
+import http from 'http';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
@@ -522,55 +523,44 @@ Google Search를 활용하여 실제 국내외 패션 브랜드(예: 무신사 �
   }
 });
 
-// REQ-04: Nearby Offline Fashion Store Discovery (Grounded via Gemini Google Search + Distance Calculation)
-app.post('/api/stores/nearby', async (req: Request, res: Response) => {
+// Real-Time Fashion Trend & Price Search (Google Search Grounding via gemini-4-hydrogen)
+app.post('/api/search/fashion', async (req: Request, res: Response) => {
   const startedAt = Date.now();
   try {
-    const { brand, brandKo, category, productName, district, lat, lng } = req.body as {
-      brand?: string;
-      brandKo?: string;
-      category?: string;
-      productName?: string;
-      district?: string;
-      lat?: number;
-      lng?: number;
-    };
-
-    const userLat = typeof lat === 'number' && !Number.isNaN(lat) ? lat : 37.5446;
-    const userLng = typeof lng === 'number' && !Number.isNaN(lng) ? lng : 127.0567;
-    const districtName = district || '성수동';
-    const targetBrand = brandKo || brand || '컨템포러리 패션';
+    const { query } = req.body as { query?: string };
+    const cleanQuery = typeof query === 'string' ? query.trim() : '';
+    if (!cleanQuery) {
+      res.status(400).json({ error: '검색할 브랜드명, 상품명 또는 패션 트렌드 키워드를 입력해 주세요.' });
+      return;
+    }
 
     const ai = getGeminiClient();
 
     const response = await ai.models.generateContent({
       model: 'gemini-4-hydrogen',
-      contents: `당신은 한국 오프라인 패션 매장 O2O 안내 전문가입니다.
-사용자 기준 위치: ${districtName} (위도 ${userLat.toFixed(4)}, 경도 ${userLng.toFixed(4)}).
-찾고 있는 브랜드/아이템: 브랜드="${targetBrand}" (${brand || ''}), 카테고리="${category || '의류'}", 제품="${productName || ''}".
+      contents: `당신은 한국 패션 커머스 및 최신 트렌드 리서치 전문가입니다.
+사용자 검색어: "${cleanQuery}"
 
-Google Search를 사용해 실제 한국 서울/수도권(특히 ${districtName} 인근 및 접근 가능한 주요 상권)에 존재하는 오프라인 매장 5곳을 찾아주세요.
-- 해당 브랜드의 실제 플래그십 스토어, 백화점 입점 매장(더현대 서울, 신세계 강남, 롯데백화점 본점, 갤러리아 등), 또는 해당 브랜드를 취급하거나 동일 카테고리를 직접 입어볼 수 있는 대표 편집샵(무신사 엠프티 성수, 29CM 성수, 비이커 한남/성수, 웍스아웃, 카시나, EQL 성수 등)을 우선 선정하세요.
-- 각 매장의 실제 도로명 주소와 정확한 위도(lat), 경도(lng), 영업시간, 대표 전화번호(확인 불가 시 "매장 문의")를 조사하세요.
-- 오프라인 실시간 개별 사이즈 재고는 확정할 수 없으므로 stockNote에 방문 전 확인 필요 여부를 정직하게 안내하세요.
+Google Search를 활용하여 최신 한국 패션 시장 정보, 실제 브랜드·인기 제품군, 현재 온라인 시세 및 주요 구매처 동향을 조사하세요.
+확인되지 않은 가격이나 품번은 확정 사실처럼 쓰지 말고 참고 가격대로 안내하세요.
 
 반드시 아래 JSON 형식만 \`\`\`json 코드 블록으로 반환하세요:
 \`\`\`json
 {
-  "stores": [
+  "headline": "최신 검색 결과 핵심 한 줄 요약",
+  "summary": "최신 패션 트렌드 및 가격 동향 요약 (2~3문장)",
+  "marketInsights": [
+    "핵심 포인트 1 (예: 주요 인기 컬러/실루엣)",
+    "핵심 포인트 2 (예: 온라인 주요 입점처 및 할인 동향)",
+    "핵심 포인트 3 (예: 오프라인 시착 추천 상권)"
+  ],
+  "highlightedItems": [
     {
-      "id": "store-1",
-      "name": "매장 공식 명칭",
-      "storeType": "flagship" | "department" | "select_shop",
-      "address": "실제 도로명 주소",
-      "district": "상권명 (예: 성수, 강남, 한남)",
-      "lat": 37.5445,
-      "lng": 127.0560,
-      "hours": "11:00 - 20:00",
-      "phone": "02-0000-0000 또는 매장 문의",
-      "stockGuidance": "likely_available" | "visit_confirm" | "call_required",
-      "stockNote": "브랜드 취급 매장 · 개별 사이즈 재고는 방문 전 확인 권장",
-      "handlingNote": "해당 브랜드 직영 플래그십 / 주요 시즌 라인 입점 등"
+      "brand": "실제 브랜드명",
+      "name": "인기 상품명",
+      "priceRange": "약 189,000원 ~ 229,000원",
+      "storeName": "무신사",
+      "note": "특징 또는 인기 이유 한 줄"
     }
   ]
 }
@@ -582,57 +572,41 @@ Google Search를 사용해 실제 한국 서울/수도권(특히 ${districtName}
     });
 
     const parsed = extractJsonBlock(response.text ?? '{}') as {
-      stores?: Array<{
-        id?: string;
+      headline?: string;
+      summary?: string;
+      marketInsights?: string[];
+      highlightedItems?: Array<{
+        brand?: string;
         name?: string;
-        storeType?: 'flagship' | 'department' | 'select_shop';
-        address?: string;
-        district?: string;
-        lat?: number;
-        lng?: number;
-        hours?: string;
-        phone?: string;
-        stockGuidance?: 'likely_available' | 'visit_confirm' | 'call_required';
-        stockNote?: string;
-        handlingNote?: string;
+        priceRange?: string;
+        storeName?: string;
+        note?: string;
       }>;
     };
 
     const groundingSources = extractGroundingSources(response);
 
-    const stores = (parsed.stores ?? [])
-      .filter((s) => s.name && typeof s.lat === 'number' && typeof s.lng === 'number')
-      .map((s, idx) => {
-        const sLat = Number(s.lat);
-        const sLng = Number(s.lng);
-        const distanceKm = haversineKm(userLat, userLng, sLat, sLng);
-        const encodedName = encodeURIComponent(s.name || '');
-        return {
-          id: s.id || `store-${idx + 1}`,
-          name: s.name || '오프라인 취급 매장',
-          storeType: (['flagship', 'department', 'select_shop'].includes(s.storeType || '')
-            ? s.storeType
-            : 'select_shop') as 'flagship' | 'department' | 'select_shop',
-          address: s.address || '서울특별시',
-          district: s.district || districtName,
-          lat: sLat,
-          lng: sLng,
-          distanceKm,
-          hours: s.hours || '11:00 - 20:00 (방문 전 확인 권장)',
-          phone: s.phone || '매장 문의',
-          stockGuidance: (['likely_available', 'visit_confirm', 'call_required'].includes(s.stockGuidance || '')
-            ? s.stockGuidance
-            : 'visit_confirm') as 'likely_available' | 'visit_confirm' | 'call_required',
-          stockNote: s.stockNote || '오프라인 실시간 재고 정보는 제한적입니다. 방문 전 유선 확인을 권장합니다.',
-          handlingNote: s.handlingNote || `${targetBrand} 및 유사 스타일 취급 매장`,
-          naverMapUrl: `https://map.naver.com/p/search/${encodedName}`,
-          kakaoMapUrl: `https://map.kakao.com/link/search/${encodedName}`,
-        };
-      })
-      .sort((a, b) => a.distanceKm - b.distanceKm);
+    const highlightedItems = (parsed.highlightedItems ?? []).slice(0, 4).map((item, idx) => {
+      const brand = item.brand || '트렌드 브랜드';
+      const name = item.name || cleanQuery;
+      const storeName = item.storeName || '네이버 쇼핑';
+      return {
+        id: `trend-item-${idx + 1}`,
+        brand,
+        name,
+        priceRange: item.priceRange || '판매처 확인 필요',
+        storeName,
+        note: item.note || '최신 검색 결과 기반 추천 아이템',
+        searchUrl: buildShoppingSearchUrl(storeName, `${brand} ${name}`),
+      };
+    });
 
     res.json({
-      stores,
+      query: cleanQuery,
+      headline: parsed.headline || `"${cleanQuery}" 실시간 패션 검색 브리핑`,
+      summary: parsed.summary || '최신 웹 검색 결과를 바탕으로 요약한 패션 동향입니다.',
+      marketInsights: Array.isArray(parsed.marketInsights) ? parsed.marketInsights.slice(0, 4) : [],
+      highlightedItems,
       groundingSources,
       elapsedMs: Date.now() - startedAt,
     });
@@ -644,11 +618,18 @@ Google Search를 사용해 실제 한국 서울/수도권(특히 ${districtName}
 
 async function startServer() {
   const isProd = process.env.NODE_ENV === 'production';
+  const httpServer = http.createServer(app);
 
   if (!isProd) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        hmr: {
+          server: httpServer,
+        },
+        watch: process.env.DISABLE_HMR === 'true' ? null : {},
+      },
       appType: 'spa',
     });
     app.use(vite.middlewares);
@@ -665,7 +646,7 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`Fashion Scanner server running on http://0.0.0.0:${PORT}`);
   });
 }

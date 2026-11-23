@@ -93,19 +93,34 @@ export interface FashionAnalysisResult {
 export interface OfflineStore {
   id: string;
   name: string;
-  storeType: 'flagship' | 'department' | 'select_shop';
   address: string;
-  district: string;
   lat: number;
   lng: number;
   distanceKm: number;
-  hours: string;
-  phone: string;
-  stockGuidance: 'likely_available' | 'visit_confirm' | 'call_required';
-  stockNote: string;
-  handlingNote: string;
-  naverMapUrl: string;
-  kakaoMapUrl: string;
+  rating?: number;
+  userRatingCount?: number;
+  phone?: string;
+  weekdayDescriptions?: string[];
+  isOpenNow?: boolean;
+  googleMapsUri: string;
+}
+
+export interface FashionSearchBriefing {
+  query: string;
+  headline: string;
+  summary: string;
+  marketInsights: string[];
+  highlightedItems: Array<{
+    id: string;
+    brand: string;
+    name: string;
+    priceRange: string;
+    storeName: string;
+    note: string;
+    searchUrl: string;
+  }>;
+  groundingSources: GroundingSource[];
+  elapsedMs: number;
 }
 
 export interface WardrobeFolder {
