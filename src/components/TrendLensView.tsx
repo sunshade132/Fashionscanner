@@ -2,6 +2,7 @@ import { useMemo, useState } from 'react';
 import { ExternalLink, Globe, Loader2, ScanLine, Search } from 'lucide-react';
 import { CURATED_TREND_LOOKS, TREND_KEYWORDS } from '../data/catalog';
 import type { FashionSearchBriefing, TrendLook } from '../types/fashion';
+import { validateFashionSearchResponse } from '../utils/geminiResponseValidator';
 import { OfflineStoreMap } from './OfflineStoreMap';
 
 interface TrendLensViewProps {
@@ -49,11 +50,16 @@ export function TrendLensView({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ query: trimmed }),
       });
-      const data = (await res.json()) as FashionSearchBriefing & { error?: string };
+      const rawData = (await res.json()) as { error?: string };
       if (!res.ok) {
-        throw new Error(data.error || '실시간 패션 검색 중 오류가 발생했습니다.');
+        throw new Error(rawData?.error || '실시간 패션 검색 중 오류가 발생했습니다.');
       }
-      setBriefing(data);
+      const validatedBriefing = validateFashionSearchResponse(
+        rawData,
+        trimmed,
+        'client:search/fashion'
+      );
+      setBriefing(validatedBriefing);
     } catch (err) {
       setSearchError(
         err instanceof Error

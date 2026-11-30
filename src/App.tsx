@@ -27,6 +27,10 @@ import type {
   TrendLook,
 } from './types/fashion';
 import {
+  validateAnalysisResponse,
+  validateDetectResponse,
+} from './utils/geminiResponseValidator';
+import {
   compressDataUrl,
   cropImageByBox2D,
   loadImageUrlAsDataUrl,
@@ -102,10 +106,12 @@ export default function App() {
           mimeType,
         }),
       });
-      const data = (await res.json()) as DetectResponse & { error?: string };
+      const rawData = (await res.json()) as { error?: string };
       if (!res.ok) {
-        throw new Error(data.error || 'AI 의류 영역 인식 중 오류가 발생했습니다.');
+        throw new Error(rawData?.error || 'AI 의류 영역 인식 중 오류가 발생했습니다.');
       }
+
+      const data = validateDetectResponse(rawData, 'client:vision/detect');
 
       if (!data.hasClothing || !data.items || data.items.length === 0) {
         setErrorMessage(
@@ -226,14 +232,13 @@ export default function App() {
           }),
         });
 
-        const data = (await res.json()) as Omit<
-          FashionAnalysisResult,
-          'id' | 'createdAt' | 'fullImageUrl' | 'croppedImageUrl' | 'selectedBox'
-        > & { error?: string };
+        const rawData = (await res.json()) as { error?: string };
 
         if (!res.ok) {
-          throw new Error(data.error || 'AI 상품 분석 중 오류가 발생했습니다.');
+          throw new Error(rawData?.error || 'AI 상품 분석 중 오류가 발생했습니다.');
         }
+
+        const data = validateAnalysisResponse(rawData, 'client:vision/analyze');
 
         const fullResult: FashionAnalysisResult = {
           id: `scan-${Date.now()}`,
@@ -248,6 +253,7 @@ export default function App() {
           offers: data.offers,
           similarStyles: data.similarStyles,
           groundingSources: data.groundingSources,
+          searchMode: data.searchMode,
           elapsedMs: data.elapsedMs,
         };
 

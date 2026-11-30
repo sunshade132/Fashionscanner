@@ -6,6 +6,11 @@ import http from 'http';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
+import {
+  isPlainObject,
+  validateByJsonSchema,
+  type SchemaNode,
+} from './src/utils/geminiResponseValidator.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -15,9 +20,45 @@ const PORT = Number(process.env.PORT) || 3000;
 
 app.use(express.json({ limit: '15mb' }));
 
+function getTextPreview(rawText: string, maxLen = 280): string {
+  const singleLine = rawText.replace(/\s+/g, ' ').trim();
+  return singleLine.length > maxLen ? `${singleLine.slice(0, maxLen)}...` : singleLine;
+}
+
+function summarizeError(err: unknown): { status?: number; message: string } {
+  const errorObj = err as { status?: number; statusCode?: number; message?: string };
+  const status = errorObj?.statusCode || errorObj?.status;
+  const rawMessage = errorObj?.message || String(err);
+  return {
+    status,
+    message: rawMessage.length > 300 ? `${rawMessage.slice(0, 300)}...` : rawMessage,
+  };
+}
+
+function logGemini(
+  level: 'info' | 'warn' | 'error',
+  context: string,
+  message: string,
+  meta?: Record<string, unknown>
+): void {
+  const timestamp = new Date().toISOString();
+  const prefix = `[${timestamp}] [Gemini:${context}] ${message}`;
+  if (meta) {
+    console[level](prefix, JSON.stringify(meta));
+  } else {
+    console[level](prefix);
+  }
+}
+
+function isGeminiKeyConfigured(): boolean {
+  const apiKey = process.env.GEMINI_API_KEY?.trim();
+  return Boolean(apiKey && apiKey !== 'MY_GEMINI_API_KEY');
+}
+
 function getGeminiClient(): GoogleGenAI {
-  const apiKey = process.env.GEMINI_API_KEY;
+  const apiKey = process.env.GEMINI_API_KEY?.trim();
   if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
+    logGemini('error', 'config', 'GEMINI_API_KEY가 설정되지 않았거나 기본 플레이스홀더 상태입니다.');
     throw Object.assign(new Error('GEMINI_API_KEY가 설정되지 않았습니다. Settings > Secrets에서 API 키를 확인해 주세요.'), {
       statusCode: 500,
     });
@@ -32,18 +73,47 @@ function getGeminiClient(): GoogleGenAI {
   });
 }
 
-function extractJsonBlock(rawText: string): unknown {
+function extractJsonBlock(rawText: string, context = 'unknown'): unknown {
   const trimmed = rawText.trim();
+  if (!trimmed) {
+    logGemini('error', context, 'JSON 파싱 실패: Gemini 응답 본문이 비어 있습니다.', {
+      responseLength: 0,
+    });
+    throw new Error('AI 응답이 비어 있어 구조화된 데이터로 해석하지 못했습니다. 다시 시도해 주세요.');
+  }
+
   const fencedMatch = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
   const candidate = fencedMatch ? fencedMatch[1].trim() : trimmed;
   try {
     return JSON.parse(candidate);
-  } catch {
+  } catch (primaryErr) {
     const firstBrace = candidate.indexOf('{');
     const lastBrace = candidate.lastIndexOf('}');
     if (firstBrace !== -1 && lastBrace > firstBrace) {
-      return JSON.parse(candidate.slice(firstBrace, lastBrace + 1));
+      const sliced = candidate.slice(firstBrace, lastBrace + 1);
+      try {
+        const parsed = JSON.parse(sliced);
+        logGemini('warn', context, '1차 JSON 파싱 실패 후 중괄호 영역 추출로 복구했습니다.', {
+          primaryError: primaryErr instanceof Error ? primaryErr.message : String(primaryErr),
+          responseLength: rawText.length,
+        });
+        return parsed;
+      } catch (sliceErr) {
+        logGemini('error', context, 'JSON 파싱 실패: 중괄호 영역 추출 후에도 유효한 JSON이 아닙니다.', {
+          primaryError: primaryErr instanceof Error ? primaryErr.message : String(primaryErr),
+          sliceError: sliceErr instanceof Error ? sliceErr.message : String(sliceErr),
+          responseLength: rawText.length,
+          preview: getTextPreview(rawText),
+        });
+        throw new Error('AI 응답을 구조화된 데이터로 해석하지 못했습니다. 다시 시도해 주세요.');
+      }
     }
+
+    logGemini('error', context, 'JSON 파싱 실패: 응답에서 JSON 객체 블록을 찾지 못했습니다.', {
+      primaryError: primaryErr instanceof Error ? primaryErr.message : String(primaryErr),
+      responseLength: rawText.length,
+      preview: getTextPreview(rawText),
+    });
     throw new Error('AI 응답을 구조화된 데이터로 해석하지 못했습니다. 다시 시도해 주세요.');
   }
 }
@@ -89,7 +159,11 @@ function isRetryableError(err: unknown): boolean {
   return status === 500 || status === 502 || status === 503 || status === 504 || msg.includes('UNAVAILABLE');
 }
 
-async function callGeminiWithRetry<T>(fn: () => Promise<T>, maxAttempts = 3): Promise<T> {
+async function callGeminiWithRetry<T>(
+  fn: () => Promise<T>,
+  maxAttempts = 3,
+  context = 'request'
+): Promise<T> {
   let lastErr: unknown;
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     try {
@@ -97,6 +171,7 @@ async function callGeminiWithRetry<T>(fn: () => Promise<T>, maxAttempts = 3): Pr
     } catch (err) {
       lastErr = err;
       if (attempt < maxAttempts && isRetryableError(err)) {
+        logGemini('warn', context, `일시적 오류로 재시도합니다 (${attempt}/${maxAttempts})`, summarizeError(err));
         await new Promise((resolve) => setTimeout(resolve, 800 * attempt));
         continue;
       }
@@ -193,36 +268,77 @@ const fashionSearchCache = new Map<string, { expiresAt: number; payload: Record<
 async function generateJsonWithModelFallback(
   ai: GoogleGenAI,
   contents: Parameters<GoogleGenAI['models']['generateContent']>[0]['contents'],
-  responseSchema: Record<string, unknown>
+  responseSchema: Record<string, unknown>,
+  context = 'generate'
 ) {
   try {
-    return await callGeminiWithRetry(() =>
-      ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
-        contents,
-        config: {
-          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-          responseMimeType: 'application/json',
-          responseSchema,
-        },
-      })
+    return await callGeminiWithRetry(
+      () =>
+        ai.models.generateContent({
+          model: 'gemini-4-hydrogen',
+          contents,
+          config: {
+            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+            responseMimeType: 'application/json',
+            responseSchema,
+          },
+        }),
+      3,
+      `${context}:gemini-4-hydrogen`
     );
   } catch (err) {
     if (!isQuotaError(err)) {
       throw err;
     }
-    return await callGeminiWithRetry(() =>
-      ai.models.generateContent({
-        model: 'gemini-3.1-flash-lite',
-        contents,
-        config: {
-          responseMimeType: 'application/json',
-          responseSchema,
-        },
-      })
+    logGemini(
+      'warn',
+      context,
+      'gemini-4-hydrogen 요청 한도 도달로 gemini-3.1-flash-lite로 자동 전환합니다.',
+      summarizeError(err)
+    );
+    return await callGeminiWithRetry(
+      () =>
+        ai.models.generateContent({
+          model: 'gemini-3.1-flash-lite',
+          contents,
+          config: {
+            responseMimeType: 'application/json',
+            responseSchema,
+          },
+        }),
+      3,
+      `${context}:gemini-3.1-flash-lite`
     );
   }
 }
+
+const DETECT_RESPONSE_SCHEMA = {
+  type: Type.OBJECT,
+  properties: {
+    hasClothing: { type: Type.BOOLEAN },
+    message: { type: Type.STRING },
+    overallStyle: { type: Type.STRING },
+    items: {
+      type: Type.ARRAY,
+      items: {
+        type: Type.OBJECT,
+        properties: {
+          id: { type: Type.STRING },
+          label: { type: Type.STRING },
+          category: { type: Type.STRING },
+          color: { type: Type.STRING },
+          confidence: { type: Type.STRING },
+          box2d: {
+            type: Type.ARRAY,
+            items: { type: Type.INTEGER },
+          },
+        },
+        required: ['id', 'label', 'category', 'color', 'confidence', 'box2d'],
+      },
+    },
+  },
+  required: ['hasClothing', 'message', 'overallStyle', 'items'],
+};
 
 const ANALYZE_RESPONSE_SCHEMA = {
   type: Type.OBJECT,
@@ -356,25 +472,51 @@ const FASHION_SEARCH_RESPONSE_SCHEMA = {
 async function parseOrStructureJson<T>(
   ai: GoogleGenAI,
   rawText: string,
-  responseSchema: Record<string, unknown>
+  responseSchema: SchemaNode,
+  context = 'parse'
 ): Promise<T> {
+  let rawParsed: unknown;
   try {
-    return extractJsonBlock(rawText) as T;
-  } catch {
+    rawParsed = extractJsonBlock(rawText, context);
+  } catch (initialParseErr) {
+    logGemini('warn', context, '1차 JSON 파싱 실패로 스키마 기반 JSON 재구조화를 시도합니다.', {
+      error: initialParseErr instanceof Error ? initialParseErr.message : String(initialParseErr),
+      responseLength: rawText.length,
+    });
+
     const structured = await generateJsonWithModelFallback(
       ai,
       `다음 패션 리서치 원문을 지정된 JSON 스키마에 정확히 맞춰 한국어로 구조화하세요. 원문에 없는 URL이나 확인되지 않은 품번은 지어내지 마세요.\n\n[원문]\n${rawText}`,
-      responseSchema
+      responseSchema as unknown as Record<string, unknown>,
+      `${context}:restructure`
     );
-    return JSON.parse((structured.text ?? '{}').trim()) as T;
+
+    const restructuredText = (structured.text ?? '').trim();
+    try {
+      rawParsed = extractJsonBlock(restructuredText, `${context}:restructure`);
+    } catch (finalParseErr) {
+      logGemini('error', context, 'JSON 재구조화 후 최종 파싱에도 실패했습니다.', {
+        error: finalParseErr instanceof Error ? finalParseErr.message : String(finalParseErr),
+        responseLength: restructuredText.length,
+        preview: getTextPreview(restructuredText),
+      });
+      throw new Error('AI 응답의 JSON 형식을 해석하지 못했습니다. 잠시 후 다시 시도해 주세요.');
+    }
   }
+
+  const validated = validateByJsonSchema<T>(
+    rawParsed,
+    responseSchema,
+    context,
+    (message, meta) => logGemini('warn', context, message, meta)
+  );
+  return validated.data;
 }
 
 app.get('/api/health', (_req: Request, res: Response) => {
-  const apiKey = process.env.GEMINI_API_KEY;
   res.json({
     ok: true,
-    geminiConfigured: Boolean(apiKey && apiKey !== 'MY_GEMINI_API_KEY'),
+    geminiConfigured: isGeminiKeyConfigured(),
   });
 });
 
@@ -410,36 +552,11 @@ app.post('/api/vision/detect', async (req: Request, res: Response) => {
           },
         ],
       },
-      {
-        type: Type.OBJECT,
-        properties: {
-          hasClothing: { type: Type.BOOLEAN },
-          message: { type: Type.STRING },
-          overallStyle: { type: Type.STRING },
-          items: {
-            type: Type.ARRAY,
-            items: {
-              type: Type.OBJECT,
-              properties: {
-                id: { type: Type.STRING },
-                label: { type: Type.STRING },
-                category: { type: Type.STRING },
-                color: { type: Type.STRING },
-                confidence: { type: Type.STRING },
-                box2d: {
-                  type: Type.ARRAY,
-                  items: { type: Type.INTEGER },
-                },
-              },
-              required: ['id', 'label', 'category', 'color', 'confidence', 'box2d'],
-            },
-          },
-        },
-        required: ['hasClothing', 'message', 'overallStyle', 'items'],
-      }
+      DETECT_RESPONSE_SCHEMA,
+      'vision/detect'
     );
 
-    const parsed = JSON.parse((response.text ?? '{}').trim()) as {
+    const parsed = await parseOrStructureJson<{
       hasClothing?: boolean;
       message?: string;
       overallStyle?: string;
@@ -451,10 +568,16 @@ app.post('/api/vision/detect', async (req: Request, res: Response) => {
         confidence: string;
         box2d: number[];
       }>;
-    };
+    }>(ai, response.text ?? '', DETECT_RESPONSE_SCHEMA, 'vision/detect');
 
-    const normalizedItems = (parsed.items ?? [])
-      .filter((item) => Array.isArray(item.box2d) && item.box2d.length === 4)
+    const normalizedItems = (Array.isArray(parsed.items) ? parsed.items : [])
+      .filter(
+        (item) =>
+          isPlainObject(item) &&
+          Array.isArray(item.box2d) &&
+          item.box2d.length === 4 &&
+          item.box2d.every((coord) => typeof coord === 'number' && Number.isFinite(coord))
+      )
       .map((item, idx) => {
         const [rawYmin, rawXmin, rawYmax, rawXmax] = item.box2d;
         const ymin = Math.max(0, Math.min(950, Math.round(rawYmin)));
@@ -471,15 +594,27 @@ app.post('/api/vision/detect', async (req: Request, res: Response) => {
         };
       });
 
+    const hasClothing =
+      typeof parsed.hasClothing === 'boolean'
+        ? parsed.hasClothing && normalizedItems.length > 0
+        : normalizedItems.length > 0;
+
     res.json({
-      hasClothing: Boolean(parsed.hasClothing) && normalizedItems.length > 0,
-      message: parsed.message || (normalizedItems.length > 0 ? '의류 영역을 자동으로 인식했습니다.' : '사진에서 의류를 찾지 못했습니다.'),
+      hasClothing,
+      message:
+        parsed.message ||
+        (normalizedItems.length > 0 ? '의류 영역을 자동으로 인식했습니다.' : '사진에서 의류를 찾지 못했습니다.'),
       overallStyle: parsed.overallStyle || '컨템포러리 캐주얼',
       items: normalizedItems,
       elapsedMs: Date.now() - startedAt,
     });
   } catch (err) {
     const formatted = formatErrorResponse(err);
+    logGemini('error', 'vision/detect', '의류 영역 탐지 요청 실패', {
+      status: formatted.status,
+      elapsedMs: Date.now() - startedAt,
+      ...summarizeError(err),
+    });
     res.status(formatted.status).json({ error: formatted.message });
   }
 });
@@ -615,13 +750,26 @@ ${useWebSearch ? `
                 tools: [{ googleSearch: {} }],
               },
             }),
-          1
+          1,
+          'vision/analyze:googleSearch'
         );
       } catch (searchErr) {
         if (isQuotaError(searchErr)) {
+          logGemini(
+            'warn',
+            'vision/analyze',
+            'Google Search 그라운딩 한도 초과(429)로 스키마 기반 AI 비전 분석으로 전환합니다.',
+            summarizeError(searchErr)
+          );
           markGoogleSearchQuotaExceeded();
           usedSearchFallback = true;
         } else if (isRetryableError(searchErr)) {
+          logGemini(
+            'warn',
+            'vision/analyze',
+            'Google Search 그라운딩 일시 오류로 스키마 기반 AI 비전 분석으로 전환합니다.',
+            summarizeError(searchErr)
+          );
           usedSearchFallback = true;
         } else {
           throw searchErr;
@@ -636,7 +784,8 @@ ${useWebSearch ? `
       response = await generateJsonWithModelFallback(
         ai,
         { parts: [...imageParts, { text: buildAnalyzePrompt(false) }] },
-        ANALYZE_RESPONSE_SCHEMA
+        ANALYZE_RESPONSE_SCHEMA,
+        'vision/analyze'
       );
     }
 
@@ -685,7 +834,7 @@ ${useWebSearch ? `
         keyDetail?: string;
         storeName?: string;
       }>;
-    }>(ai, rawText, ANALYZE_RESPONSE_SCHEMA);
+    }>(ai, rawText, ANALYZE_RESPONSE_SCHEMA, 'vision/analyze');
 
     const groundingSources = extractGroundingSources(response);
 
@@ -693,7 +842,9 @@ ${useWebSearch ? `
     const productName = parsed.product?.name || selectedLabel || '의류 아이템';
     const searchKeyword = `${productBrand !== '미확인 브랜드' ? productBrand : ''} ${productName}`.trim();
 
-    const sanitizedOffers = (parsed.offers ?? []).map((offer, idx) => {
+    const sanitizedOffers = (Array.isArray(parsed.offers) ? parsed.offers : [])
+      .filter((offer) => isPlainObject(offer))
+      .map((offer, idx) => {
       const storeName = offer.storeName || '네이버 쇼핑';
       const hasValidExternalUrl =
         typeof offer.url === 'string' &&
@@ -737,7 +888,9 @@ ${useWebSearch ? `
       };
     });
 
-    const sanitizedSimilar = (parsed.similarStyles ?? []).map((sim, idx) => {
+    const sanitizedSimilar = (Array.isArray(parsed.similarStyles) ? parsed.similarStyles : [])
+      .filter((sim) => isPlainObject(sim))
+      .map((sim, idx) => {
       const storeName = sim.storeName || '무신사';
       const simBrand = sim.brand || '국내 컨템포러리';
       const simName = sim.name || '유사 스타일 아이템';
@@ -763,9 +916,13 @@ ${useWebSearch ? `
       (!styleCodeVerified || !priceVerified
         ? 'AI 비전 분석 기반 참고 정보입니다. 정확한 품번·실시간 재고 및 최종 판매가는 구매 전 판매처 상세 페이지에서 확인해 주세요.'
         : '');
+    const normalizedMatchStatus =
+      parsed.matchStatus === 'exact' || parsed.matchStatus === 'partial' || parsed.matchStatus === 'not_found'
+        ? parsed.matchStatus
+        : 'partial';
 
     res.json({
-      matchStatus: parsed.matchStatus || 'partial',
+      matchStatus: normalizedMatchStatus,
       matchSummary: parsed.matchSummary || '이미지 특징을 기반으로 가장 유사한 브랜드와 판매처를 분석했습니다.',
       dataLimitations: baseLimitation,
       product: {
@@ -782,7 +939,9 @@ ${useWebSearch ? `
         estimatedRetailPrice: Number(parsed.product?.estimatedRetailPrice) || 0,
         priceVerified,
         description: parsed.product?.description || '이미지 비전 분석으로 도출된 주요 의류 특징입니다.',
-        styleKeywords: Array.isArray(parsed.product?.styleKeywords) ? parsed.product.styleKeywords.slice(0, 5) : [],
+        styleKeywords: Array.isArray(parsed.product?.styleKeywords)
+          ? parsed.product.styleKeywords.filter((kw): kw is string => typeof kw === 'string' && kw.trim().length > 0).slice(0, 5)
+          : [],
       },
       offers: sanitizedOffers,
       similarStyles: sanitizedSimilar,
@@ -792,6 +951,11 @@ ${useWebSearch ? `
     });
   } catch (err) {
     const formatted = formatErrorResponse(err);
+    logGemini('error', 'vision/analyze', '의류 상세 분석 요청 실패', {
+      status: formatted.status,
+      elapsedMs: Date.now() - startedAt,
+      ...summarizeError(err),
+    });
     res.status(formatted.status).json({ error: formatted.message });
   }
 });
@@ -863,13 +1027,26 @@ ${useWebSearch ? `
                 tools: [{ googleSearch: {} }],
               },
             }),
-          1
+          1,
+          'search/fashion:googleSearch'
         );
       } catch (searchErr) {
         if (isQuotaError(searchErr)) {
+          logGemini(
+            'warn',
+            'search/fashion',
+            'Google Search 그라운딩 한도 초과(429)로 스키마 기반 AI 검색으로 전환합니다.',
+            summarizeError(searchErr)
+          );
           markGoogleSearchQuotaExceeded();
           usedSearchFallback = true;
         } else if (isRetryableError(searchErr)) {
+          logGemini(
+            'warn',
+            'search/fashion',
+            'Google Search 그라운딩 일시 오류로 스키마 기반 AI 검색으로 전환합니다.',
+            summarizeError(searchErr)
+          );
           usedSearchFallback = true;
         } else {
           throw searchErr;
@@ -884,7 +1061,8 @@ ${useWebSearch ? `
       response = await generateJsonWithModelFallback(
         ai,
         buildSearchPrompt(false),
-        FASHION_SEARCH_RESPONSE_SCHEMA
+        FASHION_SEARCH_RESPONSE_SCHEMA,
+        'search/fashion'
       );
     }
 
@@ -899,11 +1077,14 @@ ${useWebSearch ? `
         storeName?: string;
         note?: string;
       }>;
-    }>(ai, response.text ?? '{}', FASHION_SEARCH_RESPONSE_SCHEMA);
+    }>(ai, response.text ?? '{}', FASHION_SEARCH_RESPONSE_SCHEMA, 'search/fashion');
 
     const groundingSources = extractGroundingSources(response);
 
-    const highlightedItems = (parsed.highlightedItems ?? []).slice(0, 4).map((item, idx) => {
+    const highlightedItems = (Array.isArray(parsed.highlightedItems) ? parsed.highlightedItems : [])
+      .filter((item) => isPlainObject(item))
+      .slice(0, 4)
+      .map((item, idx) => {
       const brand = item.brand || '트렌드 브랜드';
       const name = item.name || cleanQuery;
       const storeName = item.storeName || '네이버 쇼핑';
@@ -918,7 +1099,9 @@ ${useWebSearch ? `
       };
     });
 
-    const marketInsights = Array.isArray(parsed.marketInsights) ? parsed.marketInsights.slice(0, 3) : [];
+    const marketInsights = Array.isArray(parsed.marketInsights)
+      ? parsed.marketInsights.filter((insight): insight is string => typeof insight === 'string' && insight.trim().length > 0).slice(0, 3)
+      : [];
 
     const payload = {
       query: cleanQuery,
@@ -943,6 +1126,11 @@ ${useWebSearch ? `
     res.json(payload);
   } catch (err) {
     const formatted = formatErrorResponse(err);
+    logGemini('error', 'search/fashion', '패션 트렌드 검색 요청 실패', {
+      status: formatted.status,
+      elapsedMs: Date.now() - startedAt,
+      ...summarizeError(err),
+    });
     res.status(formatted.status).json({ error: formatted.message });
   }
 });
@@ -978,7 +1166,15 @@ async function startServer() {
   }
 
   httpServer.listen(PORT, '0.0.0.0', () => {
-    console.log(`Fashion Scanner server running on http://0.0.0.0:${PORT}`);
+    logGemini('info', 'startup', `Fashion Scanner server running on http://0.0.0.0:${PORT}`, {
+      geminiConfigured: isGeminiKeyConfigured(),
+      endpoints: [
+        'GET /api/health',
+        'POST /api/vision/detect',
+        'POST /api/vision/analyze',
+        'POST /api/search/fashion',
+      ],
+    });
   });
 }
 
