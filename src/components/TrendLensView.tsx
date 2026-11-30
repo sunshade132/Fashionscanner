@@ -69,30 +69,30 @@ export function TrendLensView({
     <section className="max-w-[1280px] mx-auto px-4 sm:px-6 lg:px-8 py-10 md:py-14 space-y-14">
       <div className="max-w-2xl">
         <p className="text-xs font-medium text-zinc-500">
-          트렌드 렌즈 · Google 검색 기반 실시간 패션 시세 및 인기 착장 큐레이션
+          트렌드 렌즈 · AI 패션 시세 브리핑 및 인기 착장 큐레이션
         </p>
         <h1 className="font-display text-3xl sm:text-4xl font-bold tracking-tight text-[#111113] mt-2 text-balance">
           지금 가장 많이 스캔되는 인기 착장과 실시간 시세
         </h1>
         <p className="mt-3 text-sm sm:text-base text-zinc-600 leading-relaxed">
-          최신 웹 검색 데이터로 브랜드 시세와 트렌드를 바로 확인하거나, 마음에 드는 착장을 선택해 AI 렌즈로 개별 의류를 스캔하세요.
+          브랜드 시세와 최신 스타일 트렌드를 바로 확인하거나, 마음에 드는 착장을 선택해 AI 렌즈로 개별 의류를 스캔하세요.
         </p>
       </div>
 
-      {/* Live Google Search Grounded Fashion Search Module */}
+      {/* Fashion Trend & Price Search Module */}
       <div className="bg-white border border-zinc-200 rounded-2xl p-6 sm:p-8 space-y-5">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
           <div>
             <p className="text-xs font-semibold text-[#1D4ED8] inline-flex items-center gap-1.5">
               <Globe className="w-3.5 h-3.5" />
-              <span>Google 검색 실시간 연동</span>
+              <span>AI 패션 트렌드 · 시세 검색</span>
             </p>
             <h2 className="font-display text-lg sm:text-xl font-bold text-[#111113] mt-0.5">
               브랜드 · 아이템 최신 시세 및 트렌드 검색
             </h2>
           </div>
           <span className="text-xs text-zinc-500">
-            최신 웹 출처 기반 요약 제공
+            브랜드·주요 편집샵 기준 요약 제공
           </span>
         </div>
 
@@ -158,6 +158,12 @@ export function TrendLensView({
                 <span aria-hidden="true">·</span>
                 <span className="font-mono-num">
                   {(briefing.elapsedMs / 1000).toFixed(1)}초
+                </span>
+                <span aria-hidden="true">·</span>
+                <span>
+                  {briefing.searchMode === 'google_search' && briefing.groundingSources.length > 0
+                    ? `Google 검색 출처 ${briefing.groundingSources.length}건 연동`
+                    : 'AI 패션 분석 참고 시세'}
                 </span>
               </div>
               <h3 className="font-display text-lg font-bold text-[#111113]">

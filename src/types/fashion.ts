@@ -87,6 +87,7 @@ export interface FashionAnalysisResult {
   offers: StoreOffer[];
   similarStyles: SimilarStyleItem[];
   groundingSources: GroundingSource[];
+  searchMode?: 'google_search' | 'ai_analysis';
   elapsedMs: number;
 }
 
@@ -120,6 +121,7 @@ export interface FashionSearchBriefing {
     searchUrl: string;
   }>;
   groundingSources: GroundingSource[];
+  searchMode?: 'google_search' | 'ai_analysis';
   elapsedMs: number;
 }
 

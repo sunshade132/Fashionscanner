@@ -166,6 +166,210 @@ function extractGroundingSources(response: unknown): GroundingSource[] {
   return sources.slice(0, 8);
 }
 
+let searchQuotaCooldownUntil = 0;
+let searchQuotaKeyTag = '';
+
+function getApiKeyTag(): string {
+  const key = process.env.GEMINI_API_KEY || '';
+  return key.length >= 8 ? `${key.slice(0, 4)}:${key.slice(-4)}:${key.length}` : String(key.length);
+}
+
+function shouldAttemptGoogleSearch(): boolean {
+  const currentTag = getApiKeyTag();
+  if (currentTag !== searchQuotaKeyTag) {
+    searchQuotaKeyTag = currentTag;
+    searchQuotaCooldownUntil = 0;
+  }
+  return Date.now() >= searchQuotaCooldownUntil;
+}
+
+function markGoogleSearchQuotaExceeded(): void {
+  searchQuotaKeyTag = getApiKeyTag();
+  searchQuotaCooldownUntil = Date.now() + 5 * 60 * 1000;
+}
+
+const fashionSearchCache = new Map<string, { expiresAt: number; payload: Record<string, unknown> }>();
+
+async function generateJsonWithModelFallback(
+  ai: GoogleGenAI,
+  contents: Parameters<GoogleGenAI['models']['generateContent']>[0]['contents'],
+  responseSchema: Record<string, unknown>
+) {
+  try {
+    return await callGeminiWithRetry(() =>
+      ai.models.generateContent({
+        model: 'gemini-4-hydrogen',
+        contents,
+        config: {
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          responseMimeType: 'application/json',
+          responseSchema,
+        },
+      })
+    );
+  } catch (err) {
+    if (!isQuotaError(err)) {
+      throw err;
+    }
+    return await callGeminiWithRetry(() =>
+      ai.models.generateContent({
+        model: 'gemini-3.1-flash-lite',
+        contents,
+        config: {
+          responseMimeType: 'application/json',
+          responseSchema,
+        },
+      })
+    );
+  }
+}
+
+const ANALYZE_RESPONSE_SCHEMA = {
+  type: Type.OBJECT,
+  properties: {
+    matchStatus: { type: Type.STRING },
+    matchSummary: { type: Type.STRING },
+    dataLimitations: { type: Type.STRING },
+    product: {
+      type: Type.OBJECT,
+      properties: {
+        brand: { type: Type.STRING },
+        brandKo: { type: Type.STRING },
+        name: { type: Type.STRING },
+        styleCode: { type: Type.STRING },
+        styleCodeVerified: { type: Type.BOOLEAN },
+        category: { type: Type.STRING },
+        color: { type: Type.STRING },
+        material: { type: Type.STRING },
+        fit: { type: Type.STRING },
+        season: { type: Type.STRING },
+        estimatedRetailPrice: { type: Type.INTEGER },
+        priceVerified: { type: Type.BOOLEAN },
+        description: { type: Type.STRING },
+        styleKeywords: { type: Type.ARRAY, items: { type: Type.STRING } },
+      },
+      required: [
+        'brand',
+        'brandKo',
+        'name',
+        'styleCode',
+        'styleCodeVerified',
+        'category',
+        'color',
+        'material',
+        'fit',
+        'season',
+        'estimatedRetailPrice',
+        'priceVerified',
+        'description',
+        'styleKeywords',
+      ],
+    },
+    offers: {
+      type: Type.ARRAY,
+      items: {
+        type: Type.OBJECT,
+        properties: {
+          storeName: { type: Type.STRING },
+          storeType: { type: Type.STRING },
+          originalPrice: { type: Type.INTEGER },
+          discountRate: { type: Type.INTEGER },
+          salePrice: { type: Type.INTEGER },
+          shippingFee: { type: Type.INTEGER },
+          shippingText: { type: Type.STRING },
+          stockStatus: { type: Type.STRING },
+          priceNote: { type: Type.STRING },
+          url: { type: Type.STRING },
+        },
+        required: [
+          'storeName',
+          'storeType',
+          'originalPrice',
+          'discountRate',
+          'salePrice',
+          'shippingFee',
+          'shippingText',
+          'stockStatus',
+          'priceNote',
+          'url',
+        ],
+      },
+    },
+    similarStyles: {
+      type: Type.ARRAY,
+      items: {
+        type: Type.OBJECT,
+        properties: {
+          id: { type: Type.STRING },
+          tier: { type: Type.STRING },
+          brand: { type: Type.STRING },
+          name: { type: Type.STRING },
+          category: { type: Type.STRING },
+          estimatedPrice: { type: Type.INTEGER },
+          priceComparisonText: { type: Type.STRING },
+          matchReason: { type: Type.STRING },
+          keyDetail: { type: Type.STRING },
+          storeName: { type: Type.STRING },
+        },
+        required: [
+          'id',
+          'tier',
+          'brand',
+          'name',
+          'category',
+          'estimatedPrice',
+          'priceComparisonText',
+          'matchReason',
+          'keyDetail',
+          'storeName',
+        ],
+      },
+    },
+  },
+  required: ['matchStatus', 'matchSummary', 'dataLimitations', 'product', 'offers', 'similarStyles'],
+};
+
+const FASHION_SEARCH_RESPONSE_SCHEMA = {
+  type: Type.OBJECT,
+  properties: {
+    headline: { type: Type.STRING },
+    summary: { type: Type.STRING },
+    marketInsights: { type: Type.ARRAY, items: { type: Type.STRING } },
+    highlightedItems: {
+      type: Type.ARRAY,
+      items: {
+        type: Type.OBJECT,
+        properties: {
+          brand: { type: Type.STRING },
+          name: { type: Type.STRING },
+          priceRange: { type: Type.STRING },
+          storeName: { type: Type.STRING },
+          note: { type: Type.STRING },
+        },
+        required: ['brand', 'name', 'priceRange', 'storeName', 'note'],
+      },
+    },
+  },
+  required: ['headline', 'summary', 'marketInsights', 'highlightedItems'],
+};
+
+async function parseOrStructureJson<T>(
+  ai: GoogleGenAI,
+  rawText: string,
+  responseSchema: Record<string, unknown>
+): Promise<T> {
+  try {
+    return extractJsonBlock(rawText) as T;
+  } catch {
+    const structured = await generateJsonWithModelFallback(
+      ai,
+      `다음 패션 리서치 원문을 지정된 JSON 스키마에 정확히 맞춰 한국어로 구조화하세요. 원문에 없는 URL이나 확인되지 않은 품번은 지어내지 마세요.\n\n[원문]\n${rawText}`,
+      responseSchema
+    );
+    return JSON.parse((structured.text ?? '{}').trim()) as T;
+  }
+}
+
 app.get('/api/health', (_req: Request, res: Response) => {
   const apiKey = process.env.GEMINI_API_KEY;
   res.json({
@@ -188,57 +392,51 @@ app.post('/api/vision/detect', async (req: Request, res: Response) => {
     const cleanBase64 = imageBase64.includes(',') ? imageBase64.split(',')[1] : imageBase64;
     const safeMime = mimeType && mimeType.startsWith('image/') ? mimeType : 'image/jpeg';
 
-    const response = await callGeminiWithRetry(() =>
-      ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
-        contents: {
-          parts: [
-            {
-              inlineData: {
-                mimeType: safeMime,
-                data: cleanBase64,
-              },
+    const response = await generateJsonWithModelFallback(
+      ai,
+      {
+        parts: [
+          {
+            inlineData: {
+              mimeType: safeMime,
+              data: cleanBase64,
             },
-            {
-              text:
-                '이 사진에서 착용 중이거나 진열된 주요 의류 및 패션 아이템(아우터, 상의, 하의, 가방, 신발, 액세서리)을 최대 5개까지 탐지하세요. ' +
-                '각 아이템의 바운딩 박스 좌표 [ymin, xmin, ymax, xmax]는 0~1000 정규화 정수로 정확히 반환하세요. ' +
-                '만약 사진에 의류나 패션 아이템이 전혀 없다면 hasClothing을 false로 설정하고 한국어로 이유를 설명하세요.',
-            },
-          ],
-        },
-        config: {
-          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-          responseMimeType: 'application/json',
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              hasClothing: { type: Type.BOOLEAN },
-              message: { type: Type.STRING },
-              overallStyle: { type: Type.STRING },
-              items: {
-                type: Type.ARRAY,
-                items: {
-                  type: Type.OBJECT,
-                  properties: {
-                    id: { type: Type.STRING },
-                    label: { type: Type.STRING },
-                    category: { type: Type.STRING },
-                    color: { type: Type.STRING },
-                    confidence: { type: Type.STRING },
-                    box2d: {
-                      type: Type.ARRAY,
-                      items: { type: Type.INTEGER },
-                    },
-                  },
-                  required: ['id', 'label', 'category', 'color', 'confidence', 'box2d'],
+          },
+          {
+            text:
+              '이 사진에서 착용 중이거나 진열된 주요 의류 및 패션 아이템(아우터, 상의, 하의, 가방, 신발, 액세서리)을 최대 5개까지 탐지하세요. ' +
+              '각 아이템의 바운딩 박스 좌표 [ymin, xmin, ymax, xmax]는 0~1000 정규화 정수로 정확히 반환하세요. ' +
+              '만약 사진에 의류나 패션 아이템이 전혀 없다면 hasClothing을 false로 설정하고 한국어로 이유를 설명하세요.',
+          },
+        ],
+      },
+      {
+        type: Type.OBJECT,
+        properties: {
+          hasClothing: { type: Type.BOOLEAN },
+          message: { type: Type.STRING },
+          overallStyle: { type: Type.STRING },
+          items: {
+            type: Type.ARRAY,
+            items: {
+              type: Type.OBJECT,
+              properties: {
+                id: { type: Type.STRING },
+                label: { type: Type.STRING },
+                category: { type: Type.STRING },
+                color: { type: Type.STRING },
+                confidence: { type: Type.STRING },
+                box2d: {
+                  type: Type.ARRAY,
+                  items: { type: Type.INTEGER },
                 },
               },
+              required: ['id', 'label', 'category', 'color', 'confidence', 'box2d'],
             },
-            required: ['hasClothing', 'message', 'overallStyle', 'items'],
           },
         },
-      })
+        required: ['hasClothing', 'message', 'overallStyle', 'items'],
+      }
     );
 
     const parsed = JSON.parse((response.text ?? '{}').trim()) as {
@@ -335,20 +533,20 @@ app.post('/api/vision/analyze', async (req: Request, res: Response) => {
       ? '사용자가 유사 스타일 중심 재검색을 요청했습니다. matchStatus를 "partial"로 두고 가장 유사한 국내외 실존 브랜드 제품과 가성비 대안을 풍부하게 제시하세요.'
       : '사진 속 의류가 특정 실제 브랜드/모델과 강하게 일치하면 matchStatus를 "exact"로, 디자인·소재 특징 기반 유력 후보/유사 모델이면 "partial"로, 의류가 전혀 아니거나 식별 불가능하면 "not_found"로 설정하세요.';
 
-    parts.push({
-      text: `당신은 한국 패션 커머스 전문 AI 비전 애널리스트입니다.
+    const imageParts = parts.slice();
+    const buildAnalyzePrompt = (useWebSearch: boolean) => `당신은 한국 패션 커머스 전문 AI 비전 애널리스트입니다.
 첫 번째 이미지는 사용자가 선택한 의류 영역 크롭이며${fullImageBase64 ? ', 두 번째 이미지는 전체 착장 참고 이미지입니다' : ''}.
 선택된 힌트: 카테고리="${selectedCategory || '미지정'}", 라벨="${selectedLabel || '미지정'}".
 ${personaNote}
 ${similarInstruction}
 
-Google Search를 활용하여 실제 국내외 패션 브랜드(예: 무신사 스탠다드, 던스트, 아미, 르메르, 코스, 아크테릭스, 살로몬, 포터, 마뗑킴, 인사일런스, 쿠어, 렉토, 띠어리, 폴로 랄프로렌, 자라, 아르켓 등)와 실존하는 상품군·시세를 조사하세요.
+${useWebSearch ? 'Google Search를 활용하여' : '패션 비전 지식과 국내 리테일 시세 지식을 바탕으로'} 실제 국내외 패션 브랜드(예: 무신사 스탠다드, 던스트, 아미, 르메르, 코스, 아크테릭스, 살로몬, 포터, 마뗑킴, 인사일런스, 쿠어, 렉토, 띠어리, 폴로 랄프로렌, 자라, 아르켓 등)와 실존하는 상품군·시세를 분석하세요.
 
 중요 원칙 (PRD 4.5 준수):
 - 실제 확인되지 않은 품번(styleCode)이나 실시간 재고·가격을 확정 사실처럼 단정하지 말고, 추정/참고 정보인 경우 styleCodeVerified: false, priceVerified: false로 표기하고 dataLimitations에 명확히 안내하세요.
 - 한국 주요 온라인 판매처(무신사, 29CM, W컨셉, SSF샵, KREAM, 공식 브랜드몰, 네이버 쇼핑 등) 기준 4~5개 판매처 비교 정보를 구성하세요. 가격은 원(KRW) 정수.
 - 유사 스타일(similar) 3개 + 가성비 대안(budget_pick) 3개, 총 6개의 실제 브랜드 기반 추천 아이템을 제시하세요.
-
+${useWebSearch ? `
 반드시 아래 JSON 스키마만 \`\`\`json 코드 블록으로 반환하세요 (다른 설명 문구 금지):
 \`\`\`json
 {
@@ -400,43 +598,50 @@ Google Search를 활용하여 실제 국내외 패션 브랜드(예: 무신사 �
     }
   ]
 }
-\`\`\``,
-    });
+\`\`\`` : '- url 필드는 빈 문자열("")로 두고, matchStatus는 "exact" | "partial" | "not_found", stockStatus는 "in_stock" | "low_stock" | "sold_out" | "check_required", similarStyles[].tier는 "similar" | "budget_pick"만 사용하세요.'}`;
 
     let response;
     let usedSearchFallback = false;
-    try {
-      response = await callGeminiWithRetry(
-        () =>
-          ai.models.generateContent({
-            model: 'gemini-4-hydrogen',
-            contents: { parts },
-            config: {
-              thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-              tools: [{ googleSearch: {} }],
-            },
-          }),
-        2
-      );
-    } catch (searchErr) {
-      if (!isQuotaError(searchErr) && !isRetryableError(searchErr)) {
-        throw searchErr;
+
+    if (shouldAttemptGoogleSearch()) {
+      try {
+        response = await callGeminiWithRetry(
+          () =>
+            ai.models.generateContent({
+              model: 'gemini-4-hydrogen',
+              contents: { parts: [...imageParts, { text: buildAnalyzePrompt(true) }] },
+              config: {
+                thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+                tools: [{ googleSearch: {} }],
+              },
+            }),
+          1
+        );
+      } catch (searchErr) {
+        if (isQuotaError(searchErr)) {
+          markGoogleSearchQuotaExceeded();
+          usedSearchFallback = true;
+        } else if (isRetryableError(searchErr)) {
+          usedSearchFallback = true;
+        } else {
+          throw searchErr;
+        }
       }
+    } else {
       usedSearchFallback = true;
-      response = await callGeminiWithRetry(() =>
-        ai.models.generateContent({
-          model: 'gemini-4-hydrogen',
-          contents: { parts },
-          config: {
-            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-            responseMimeType: 'application/json',
-          },
-        })
+    }
+
+    if (usedSearchFallback || !response) {
+      usedSearchFallback = true;
+      response = await generateJsonWithModelFallback(
+        ai,
+        { parts: [...imageParts, { text: buildAnalyzePrompt(false) }] },
+        ANALYZE_RESPONSE_SCHEMA
       );
     }
 
     const rawText = response.text ?? '';
-    const parsed = extractJsonBlock(rawText) as {
+    const parsed = await parseOrStructureJson<{
       matchStatus?: 'exact' | 'partial' | 'not_found';
       matchSummary?: string;
       dataLimitations?: string;
@@ -480,7 +685,7 @@ Google Search를 활용하여 실제 국내외 패션 브랜드(예: 무신사 �
         keyDetail?: string;
         storeName?: string;
       }>;
-    };
+    }>(ai, rawText, ANALYZE_RESPONSE_SCHEMA);
 
     const groundingSources = extractGroundingSources(response);
 
@@ -553,22 +758,16 @@ Google Search를 활용하여 실제 국내외 패션 브랜드(예: 무신사 �
 
     const styleCodeVerified = usedSearchFallback ? false : Boolean(parsed.product?.styleCodeVerified);
     const priceVerified = usedSearchFallback ? false : Boolean(parsed.product?.priceVerified);
-    const fallbackNotice =
-      '현재 API 키의 Google Search 그라운딩 요청 한도로 인해 AI 비전 분석 기반 추정 정보를 표시했습니다. 실시간 웹 시세·출처 연동은 Settings > Secrets에서 결제가 연결된 API 키를 설정하면 자동 활성화됩니다.';
     const baseLimitation =
       parsed.dataLimitations ||
       (!styleCodeVerified || !priceVerified
-        ? '일부 품번·실시간 재고 및 판매가는 검색 시점 기준 참고 정보이며, 구매 전 판매처 상세 페이지 확인이 필요합니다.'
+        ? 'AI 비전 분석 기반 참고 정보입니다. 정확한 품번·실시간 재고 및 최종 판매가는 구매 전 판매처 상세 페이지에서 확인해 주세요.'
         : '');
 
     res.json({
       matchStatus: parsed.matchStatus || 'partial',
       matchSummary: parsed.matchSummary || '이미지 특징을 기반으로 가장 유사한 브랜드와 판매처를 분석했습니다.',
-      dataLimitations: usedSearchFallback
-        ? baseLimitation && !baseLimitation.includes('Google Search')
-          ? `${fallbackNotice} ${baseLimitation}`
-          : fallbackNotice
-        : baseLimitation,
+      dataLimitations: baseLimitation,
       product: {
         brand: productBrand,
         brandKo: parsed.product?.brandKo || productBrand,
@@ -588,6 +787,7 @@ Google Search를 활용하여 실제 국내외 패션 브랜드(예: 무신사 �
       offers: sanitizedOffers,
       similarStyles: sanitizedSimilar,
       groundingSources,
+      searchMode: usedSearchFallback ? 'ai_analysis' : 'google_search',
       elapsedMs: Date.now() - startedAt,
     });
   } catch (err) {
@@ -607,14 +807,25 @@ app.post('/api/search/fashion', async (req: Request, res: Response) => {
       return;
     }
 
+    const cacheKey = `${getApiKeyTag()}::${cleanQuery.toLowerCase()}`;
+    const cached = fashionSearchCache.get(cacheKey);
+    if (cached && cached.expiresAt > Date.now()) {
+      res.json({
+        ...cached.payload,
+        elapsedMs: Math.max(10, Date.now() - startedAt),
+      });
+      return;
+    }
+
     const ai = getGeminiClient();
 
-    const searchPrompt = `당신은 한국 패션 커머스 및 최신 트렌드 리서치 전문가입니다.
+    const buildSearchPrompt = (useWebSearch: boolean) => `당신은 한국 패션 커머스 및 최신 트렌드 리서치 전문가입니다.
 사용자 검색어: "${cleanQuery}"
 
-Google Search를 활용하여 최신 한국 패션 시장 정보, 실제 브랜드·인기 제품군, 현재 온라인 시세 및 주요 구매처 동향을 조사하세요.
+${useWebSearch ? 'Google Search를 활용하여' : '한국 패션 커머스 및 브랜드 시세 지식을 바탕으로'} 최신 한국 패션 시장 정보, 실제 브랜드·인기 제품군, 온라인 참고 시세 및 주요 구매처 동향을 조사하세요.
 확인되지 않은 가격이나 품번은 확정 사실처럼 쓰지 말고 참고 가격대로 안내하세요.
-
+marketInsights는 정확히 3개의 핵심 인사이트로, highlightedItems는 4개의 대표 상품으로 구성하세요.
+${useWebSearch ? `
 반드시 아래 JSON 형식만 \`\`\`json 코드 블록으로 반환하세요:
 \`\`\`json
 {
@@ -635,41 +846,49 @@ Google Search를 활용하여 최신 한국 패션 시장 정보, 실제 브랜�
     }
   ]
 }
-\`\`\``;
+\`\`\`` : ''}`;
 
     let response;
     let usedSearchFallback = false;
-    try {
-      response = await callGeminiWithRetry(
-        () =>
-          ai.models.generateContent({
-            model: 'gemini-4-hydrogen',
-            contents: searchPrompt,
-            config: {
-              thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-              tools: [{ googleSearch: {} }],
-            },
-          }),
-        2
-      );
-    } catch (searchErr) {
-      if (!isQuotaError(searchErr) && !isRetryableError(searchErr)) {
-        throw searchErr;
+
+    if (shouldAttemptGoogleSearch()) {
+      try {
+        response = await callGeminiWithRetry(
+          () =>
+            ai.models.generateContent({
+              model: 'gemini-4-hydrogen',
+              contents: buildSearchPrompt(true),
+              config: {
+                thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+                tools: [{ googleSearch: {} }],
+              },
+            }),
+          1
+        );
+      } catch (searchErr) {
+        if (isQuotaError(searchErr)) {
+          markGoogleSearchQuotaExceeded();
+          usedSearchFallback = true;
+        } else if (isRetryableError(searchErr)) {
+          usedSearchFallback = true;
+        } else {
+          throw searchErr;
+        }
       }
+    } else {
       usedSearchFallback = true;
-      response = await callGeminiWithRetry(() =>
-        ai.models.generateContent({
-          model: 'gemini-4-hydrogen',
-          contents: searchPrompt,
-          config: {
-            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-            responseMimeType: 'application/json',
-          },
-        })
+    }
+
+    if (usedSearchFallback || !response) {
+      usedSearchFallback = true;
+      response = await generateJsonWithModelFallback(
+        ai,
+        buildSearchPrompt(false),
+        FASHION_SEARCH_RESPONSE_SCHEMA
       );
     }
 
-    const parsed = extractJsonBlock(response.text ?? '{}') as {
+    const parsed = await parseOrStructureJson<{
       headline?: string;
       summary?: string;
       marketInsights?: string[];
@@ -680,7 +899,7 @@ Google Search를 활용하여 최신 한국 패션 시장 정보, 실제 브랜�
         storeName?: string;
         note?: string;
       }>;
-    };
+    }>(ai, response.text ?? '{}', FASHION_SEARCH_RESPONSE_SCHEMA);
 
     const groundingSources = extractGroundingSources(response);
 
@@ -694,28 +913,34 @@ Google Search를 활용하여 최신 한국 패션 시장 정보, 실제 브랜�
         name,
         priceRange: item.priceRange || '판매처 확인 필요',
         storeName,
-        note: item.note || '최신 검색 결과 기반 추천 아이템',
+        note: item.note || 'AI 패션 리서치 추천 아이템',
         searchUrl: buildShoppingSearchUrl(storeName, `${brand} ${name}`),
       };
     });
 
-    const baseInsights = Array.isArray(parsed.marketInsights) ? parsed.marketInsights.slice(0, 3) : [];
-    const marketInsights = usedSearchFallback
-      ? [
-          ...baseInsights,
-          '안내: 현재 API 키의 Google Search 그라운딩 한도로 인해 Gemini AI 지식 기반 참고 브리핑을 표시했습니다 (결제 연결 시 실시간 웹 출처 자동 활성화).',
-        ]
-      : baseInsights;
+    const marketInsights = Array.isArray(parsed.marketInsights) ? parsed.marketInsights.slice(0, 3) : [];
 
-    res.json({
+    const payload = {
       query: cleanQuery,
       headline: parsed.headline || `"${cleanQuery}" 패션 트렌드 브리핑`,
       summary: parsed.summary || 'AI 패션 리서치 결과를 바탕으로 요약한 트렌드 동향입니다.',
       marketInsights,
       highlightedItems,
       groundingSources,
+      searchMode: usedSearchFallback ? 'ai_analysis' : 'google_search',
       elapsedMs: Date.now() - startedAt,
+    };
+
+    if (fashionSearchCache.size >= 50) {
+      const firstKey = fashionSearchCache.keys().next().value;
+      if (firstKey) fashionSearchCache.delete(firstKey);
+    }
+    fashionSearchCache.set(cacheKey, {
+      expiresAt: Date.now() + 10 * 60 * 1000,
+      payload,
     });
+
+    res.json(payload);
   } catch (err) {
     const formatted = formatErrorResponse(err);
     res.status(formatted.status).json({ error: formatted.message });
